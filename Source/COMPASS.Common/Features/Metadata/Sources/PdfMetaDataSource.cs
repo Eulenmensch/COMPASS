@@ -45,9 +45,8 @@ namespace COMPASS.Common.Features.Metadata.Sources
             {
                 await Task.Run(() =>
                 {
-                    //using filestream is way more perfomant than calling PdfDocument.Open() directly with the path which would read the entire pdf immediatly
-                    using var fileStream = new FileStream(sources.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    using PdfDocument pdfDoc = PdfDocument.Open(fileStream, new ParsingOptions()
+                    using Stream pdfStream = OpenPdfStream(sources.Path);
+                    using PdfDocument pdfDoc = PdfDocument.Open(pdfStream, new ParsingOptions()
                     {
                         Logger = new PdfLogger(Logger),
                     });
@@ -98,6 +97,49 @@ namespace COMPASS.Common.Features.Metadata.Sources
             }
 
             return metaData;
+        }
+
+        /// <summary>
+        /// Opens a pdf for reading with PdfPig.
+        /// Using a filestream is way more performant than calling PdfDocument.Open() directly with the path,
+        /// which would read the entire pdf immediately.
+        /// However, when a pdf is missing its cross-reference table (for example when a download was cut off),
+        /// PdfPig rebuilds it by seeking to every single byte of the file. On slow or virtual file systems
+        /// (network drives, cloud sync folders) that can take hours, so those files are read into memory first.
+        /// </summary>
+        internal Stream OpenPdfStream(string path)
+        {
+            var fileStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (HasCrossReferenceOffset(fileStream))
+            {
+                return fileStream;
+            }
+
+            Logger.Warn($"{Path.GetFileName(path)} seems to be damaged or incomplete, metadata might be missing");
+            using (fileStream)
+            {
+                var memoryStream = new MemoryStream();
+                fileStream.CopyTo(memoryStream);
+                memoryStream.Position = 0;
+                return memoryStream;
+            }
+        }
+
+        /// <summary>
+        /// Checks if the end of a pdf contains the "startxref" keyword that points to its cross-reference table.
+        /// </summary>
+        internal static bool HasCrossReferenceOffset(Stream pdfStream)
+        {
+            const int tailLength = 2048; // the keyword should be in the last 1024 bytes, some margin for trailing junk
+            byte[] keyword = "startxref"u8.ToArray();
+
+            long start = Math.Max(0, pdfStream.Length - tailLength);
+            pdfStream.Seek(start, SeekOrigin.Begin);
+            byte[] tail = new byte[pdfStream.Length - start];
+            pdfStream.ReadExactly(tail);
+            pdfStream.Seek(0, SeekOrigin.Begin);
+
+            return tail.AsSpan().IndexOf(keyword) >= 0;
         }
 
         /// <summary>

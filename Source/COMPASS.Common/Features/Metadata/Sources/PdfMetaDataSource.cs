@@ -1,9 +1,10 @@
 using COMPASS.Common.Features.ISBN;
+using COMPASS.Infra.Avalonia.Barcode;
 using COMPASS.Infra.IO;
 using COMPASS.Infra.Logging;
 using COMPASS.Infra.Preferences;
-using COMPASS.Infra.Text;
 using ImageMagick;
+using SkiaSharp;
 using System.Diagnostics;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Content;
@@ -15,9 +16,22 @@ namespace COMPASS.Common.Features.Metadata.Sources
 {
     public class PdfMetadataSource : MetadataSource
     {
-        public PdfMetadataSource(ILogger logger, IPreferencesService preferencesService) :
+        private readonly IBarcodeDecoderService _barcodeDecoderService;
+
+        public PdfMetadataSource(ILogger logger, IPreferencesService preferencesService, IBarcodeDecoderService barcodeDecoderService) :
             base(logger, preferencesService)
-        { }
+        {
+            _barcodeDecoderService = barcodeDecoderService;
+        }
+
+        /// <summary>
+        /// Number of pages at the start of the pdf to search for an ISBN, usually the copyright page
+        /// </summary>
+        private const int PagesToSearchAtStart = 5;
+        /// <summary>
+        /// Number of pages at the end of the pdf to search for an ISBN, usually the back cover
+        /// </summary>
+        private const int PagesToSearchAtEnd = 2;
 
         public override MetadataSourceType Type => MetadataSourceType.PDF;
         public override bool IsValidSource(SourceSet sources) => FileFormatUtils.IsPDFFile(sources.Path);
@@ -48,20 +62,28 @@ namespace COMPASS.Common.Features.Metadata.Sources
                     // If it already has an ISBN, no need to check again
                     if (!string.IsNullOrEmpty(sources.ISBN)) return;
 
-                    //Search for an ISBN in first 5 pages
-                    for (int pageNum = 1; pageNum <= Math.Min(5, pdfDoc.NumberOfPages); pageNum++)
+                    //Search for an ISBN in the text of the first and last pages
+                    foreach (int pageNum in GetPagesToSearch(pdfDoc.NumberOfPages))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
                         Page page = pdfDoc.GetPage(pageNum);
-                        //strip text of spaces
-                        string pageContent = RegexConstants.Whitespace().Replace(ContentOrderTextExtractor.GetText(page), "");
-                        //search ISBN
-                        string isbn = Patterns.ISBN().Match(pageContent).Value;
+                        string? isbn = ISBNExtractor.FindISBN(ContentOrderTextExtractor.GetText(page));
                         if (!string.IsNullOrEmpty(isbn))
                         {
                             sources.ISBN = isbn;
-                            break;
+                            return;
+                        }
+                    }
+
+                    //Scanned pdfs have no text, but the back cover often has an ISBN barcode
+                    if (pdfDoc.NumberOfPages > 1)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string? isbn = FindISBNBarcode(sources.Path, pdfDoc.NumberOfPages - 1);
+                        if (!string.IsNullOrEmpty(isbn))
+                        {
+                            sources.ISBN = isbn;
                         }
                     }
                 }, cancellationToken);
@@ -76,6 +98,43 @@ namespace COMPASS.Common.Features.Metadata.Sources
             }
 
             return metaData;
+        }
+
+        /// <summary>
+        /// Gets the 1-based page numbers to search for an ISBN: the first few pages, then the last few
+        /// </summary>
+        internal static IEnumerable<int> GetPagesToSearch(int pageCount)
+        {
+            var first = Enumerable.Range(1, Math.Min(PagesToSearchAtStart, pageCount));
+            var last = Enumerable.Range(Math.Max(1, pageCount - PagesToSearchAtEnd + 1), Math.Min(PagesToSearchAtEnd, pageCount)).Reverse();
+            return first.Concat(last).Distinct();
+        }
+
+        /// <summary>
+        /// Renders a page of a pdf and looks for an ISBN barcode on it
+        /// </summary>
+        /// <param name="path">Path to the pdf</param>
+        /// <param name="pageIndex">0-based index of the page</param>
+        private string? FindISBNBarcode(string path, int pageIndex)
+        {
+            try
+            {
+                using var pdfStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+#pragma warning disable CA1416
+                using SKBitmap page = PDFtoImage.Conversion.ToImage(pdfStream, pageIndex, options: BarcodeRenderOptions);
+#pragma warning restore CA1416
+                string? isbn = _barcodeDecoderService.DecodeISBN(page);
+                if (isbn is not null)
+                {
+                    Logger.Info($"Found ISBN barcode in {Path.GetFileName(path)}");
+                }
+                return isbn;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Failed to search for an ISBN barcode in {Path.GetFileName(path)}: {ex.Message}");
+                return null;
+            }
         }
 
         public override Task<IMagickImage<byte>?> FetchCover(SourceSet sources, CancellationToken cancellationToken = default)
@@ -110,6 +169,14 @@ namespace COMPASS.Common.Features.Metadata.Sources
             new PDFtoImage.RenderOptions(
                 BackgroundColor: SkiaSharp.SKColor.Parse("#FFFFFF"), //some pdf's are transparent, expecting a white page underneath
                 Width: 850,
+                WithAspectRatio: true);
+
+        // Barcodes need a higher resolution than the cover to be readable
+        private static PDFtoImage.RenderOptions? _barcodeRenderOptions;
+        private static PDFtoImage.RenderOptions BarcodeRenderOptions => _barcodeRenderOptions ??=
+            new PDFtoImage.RenderOptions(
+                BackgroundColor: SkiaSharp.SKColor.Parse("#FFFFFF"),
+                Width: 2000,
                 WithAspectRatio: true);
 
         private class PdfLogger(ILogger logger) : ILog
